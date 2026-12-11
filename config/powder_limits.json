@@ -26,5 +26,12 @@
     "ridge_alpha": 0.015,
     "max_grad_norm": 4.0,
     "micro_batch_size": 16
+  },
+  "calibration_governance": {
+    "min_normal_samples": 48,
+    "min_per_channel_samples": 8,
+    "drift_epsilon": 0.35,
+    "max_window_samples": 600,
+    "clip_sigma": 12.0
   }
 }

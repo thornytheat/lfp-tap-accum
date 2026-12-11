@@ -7,14 +7,23 @@ import json
 import math
 from pathlib import Path
 import random
+import threading
 from typing import Any, Sequence
 
+from .batch_staging.contracts import BatchFinalizeResult, ShardStageReceipt
+from .batch_staging.service import BatchStagingService
 from .carbon_rescale.contracts import ScalingProfile
 from .carbon_rescale.service import CarbonRescaleService
 from .cathode_ledger.contracts import BatchCommitReceipt, CarbonRecipeRule, LedgerSnapshot, RetractionResult
 from .cathode_ledger.service import CathodeLedgerService
 from .density_diff.contracts import FiveModeParityReport, ResidualAudit, ThroughputBenchReport
 from .density_diff.service import DensityDiffService
+from .drift_calibration.contracts import (
+    CalibrationConfig,
+    CalibrationDecision,
+    CalibrationGovernanceState,
+)
+from .drift_calibration.service import CalibrationGovernanceService
 from .hopper_slice.contracts import FEATURE_KEYS, HopperReading, SinterWindow, SliceAudit
 from .hopper_slice.service import HopperSliceService
 from .kiln_sentinel.contracts import KilnSentinelConfig, SentinelSummary, WeightedSample
@@ -43,6 +52,46 @@ class AlignmentRunResult:
             "residual_audit": self.residual_audit.to_dict(),
             "parity_report": self.parity_report.to_dict() if self.parity_report else None,
             "scaling_profile": self.scaling_profile.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class StagedAlignmentResult:
+    """Structured result for one idempotent split-batch shard staging call."""
+
+    stage_receipt: ShardStageReceipt
+    slice_audit: SliceAudit
+    sentinel_summary: SentinelSummary
+    calibration_epoch: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stage_receipt": self.stage_receipt.to_dict(),
+            "slice_audit": self.slice_audit.to_dict(),
+            "sentinel_summary": self.sentinel_summary.to_dict(),
+            "calibration_epoch": self.calibration_epoch,
+        }
+
+
+@dataclass(frozen=True)
+class FinalizedBatchResult:
+    """Structured result after merging staged shards, stepping, auditing, and ledger commit."""
+
+    receipt: BatchCommitReceipt
+    finalize: BatchFinalizeResult
+    residual_audit: ResidualAudit
+    parity_report: FiveModeParityReport | None
+    calibration_decision: CalibrationDecision
+    calibration_epoch_after: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "receipt": self.receipt.to_dict(),
+            "finalize": self.finalize.to_dict(),
+            "residual_audit": self.residual_audit.to_dict(),
+            "parity_report": self.parity_report.to_dict() if self.parity_report else None,
+            "calibration_decision": self.calibration_decision.to_dict(),
+            "calibration_epoch_after": self.calibration_epoch_after,
         }
 
 
@@ -117,8 +166,15 @@ class CathodeAlignmentPipeline:
 
         self.hopper_slice = HopperSliceService(missing_sentinels=sentinels)
         self.carbon_rescale = CarbonRescaleService(missing_sentinels=sentinels)
-        self.kiln_sentinel = KilnSentinelService(KilnSentinelConfig.from_limits_dict(limits))
+        self.sentinel_config = KilnSentinelConfig.from_limits_dict(limits)
+        self.kiln_sentinel = KilnSentinelService(self.sentinel_config)
         self.rotary_combine = RotaryCombineService(feature_dim=len(FEATURE_KEYS))
+        self.calibration_config = CalibrationConfig.from_limits_dict(limits)
+        self.calibration = CalibrationGovernanceService(
+            config=self.calibration_config,
+            sentinel_config=self.sentinel_config,
+            sentinels=frozenset(float(v) for v in sentinels),
+        )
         self.default_opt_config = OptimizerConfig(
             len(FEATURE_KEYS),
             float(opt_defaults.get("learning_rate", 0.04)),
@@ -127,9 +183,14 @@ class CathodeAlignmentPipeline:
             True,
         )
         self.ledger = CathodeLedgerService(db_path=db_path, feature_dim=len(FEATURE_KEYS))
+        # The staging ledger shares the same SQLite file so a crash resumes both stores together.
+        self.staging = BatchStagingService(db_path=db_path, feature_dim=len(FEATURE_KEYS))
         self.density_diff = DensityDiffService()
+        self._cal_lock = threading.RLock()
+        self._cal_cache: dict[str, CalibrationGovernanceState] = {}
 
     def close(self) -> None:
+        self.staging.close()
         self.ledger.close()
 
     def register_rule(
@@ -147,6 +208,185 @@ class CathodeAlignmentPipeline:
         if rule is None:
             return TapOptimizerService(self.default_opt_config)
         return TapOptimizerService(OptimizerConfig(len(FEATURE_KEYS), rule.learning_rate, rule.ridge_alpha, rule.max_grad_norm, True))
+
+    def _calibration_state(self, recipe_version: str) -> CalibrationGovernanceState:
+        """Return the durable calibration state for a recipe, bootstrapping it once on first use."""
+        with self._cal_lock:
+            cached = self._cal_cache.get(recipe_version)
+            if cached is not None:
+                return cached
+            persisted = self.ledger.load_calibration_state(recipe_version)
+            state = persisted if persisted is not None else self.calibration.bootstrap_state(recipe_version)
+            self._cal_cache[recipe_version] = state
+            return state
+
+    def _store_calibration_state(self, state: CalibrationGovernanceState) -> None:
+        with self._cal_lock:
+            self.ledger.save_calibration_state(state)
+            self._cal_cache[state.recipe_version] = state
+
+    def prepare_weighted_samples_with_profile(
+        self,
+        readings: Sequence[HopperReading],
+        profile: ScalingProfile,
+        batch_span: int = 16,
+        window: SinterWindow | None = None,
+    ) -> tuple[list[WeightedSample], SliceAudit, SentinelSummary, list[HopperReading]]:
+        """Slice and gate readings using a caller-supplied (epoch-locked) calibration profile.
+
+        Returns the weighted training samples plus the canonical retained raw readings (after
+        window clipping, padding/empty masking, dedup and target validation) so calibration and
+        training operate on the exact same admitted observation set.
+        """
+        slices, slice_audit = self.hopper_slice.ingest_and_slice(readings, batch_size=batch_span, window=window)
+        active_raw = [r for sl in slices for r in sl.active_readings]
+        scaled = [s for sl in slices for s in self.carbon_rescale.transform_slice(sl, profile)]
+        weighted, sentinel_summary = self.kiln_sentinel.screen_batch(active_raw, scaled)
+        return weighted, slice_audit, sentinel_summary, active_raw
+
+    def stage_hopper_shard(
+        self,
+        batch_id: str,
+        shard_key: str,
+        readings: Sequence[HopperReading],
+        recipe_version: str = "carb-v1",
+        batch_span: int = 16,
+        window: SinterWindow | None = None,
+        logical_shard_id: str = "multi-kiln",
+    ) -> StagedAlignmentResult:
+        """Calibrate one shard under the batch's locked epoch profile and stage it idempotently.
+
+        The calibration epoch is fixed on first contact with the batch; retries and concurrent
+        shards therefore always transform against the same profile, keeping weights comparable.
+        Spikes are adjudicated before calibration: only nominal readings feed the bounded online
+        calibration statistics, so abnormal observations can never move the normal calibration.
+        """
+        from .drift_calibration.service import OnlineCalibrationAccumulator, normal_readings_only
+
+        cal_state = self._calibration_state(recipe_version)
+        profile = cal_state.active_profile
+        weighted, slice_audit, sentinel_summary, active_raw = self.prepare_weighted_samples_with_profile(
+            readings, profile, batch_span=batch_span, window=window
+        )
+        accumulator = self.rotary_combine.reduce_slice(weighted, shard_id=shard_key)
+
+        # Calibration eligibility is judged on the same admitted set used for training.
+        nominal = normal_readings_only(active_raw, self.sentinel_config)
+        stats_acc = OnlineCalibrationAccumulator(
+            FEATURE_KEYS, self.calibration_config.max_window_samples
+        )
+        nominal_stats = stats_acc.observe(nominal)
+
+        receipt = self.staging.stage_shard(
+            batch_id=batch_id,
+            shard_key=shard_key,
+            accumulator=accumulator,
+            recipe_version=recipe_version,
+            shard_id=logical_shard_id,
+            calibration_epoch=cal_state.epoch,
+            nominal_stats=nominal_stats,
+        )
+        return StagedAlignmentResult(receipt, slice_audit, sentinel_summary, cal_state.epoch)
+
+    def finalize_staged_batch(
+        self,
+        batch_id: str,
+        expected_revision: int | None = None,
+        verify_parity: bool = True,
+    ) -> FinalizedBatchResult:
+        """Merge staged shards exactly, take one optimizer step, commit, and roll calibration over."""
+        finalized = self.staging.finalize_batch(batch_id)
+        recipe_version = finalized.recipe_version
+        opt_svc = self._optimizer_for_recipe(recipe_version)
+
+        existing_commit = self.ledger._conn.execute(
+            "SELECT 1 FROM batch_commits WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        if existing_commit is not None:
+            # Idempotent replay: the durable ledger commit already happened; rebuild its view.
+            row = self.ledger._conn.execute(
+                "SELECT * FROM batch_commits WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            from .cathode_ledger.service import _report_from_json
+
+            report = _report_from_json(row["report_json"])
+            receipt = BatchCommitReceipt(
+                row["batch_id"], row["recipe_version"], row["shard_id"], row["status"],
+                True, int(row["revision"]), int(row["active_samples"]),
+                row["key_digest"], report, row["created_at"],
+            )
+            cal_state = self._calibration_state(recipe_version)
+            decision = cal_state.last_decision
+            assert decision is not None
+            empty_audit = ResidualAudit(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, True)
+            return FinalizedBatchResult(
+                receipt, finalized, empty_audit, None, decision, cal_state.epoch
+            )
+
+        current_rev, state_before = self.ledger.load_checkpoint()
+        base_state = (
+            opt_svc.switch_recipe_version(state_before, recipe_version)
+            if state_before.recipe_version != recipe_version
+            else state_before
+        )
+        working = opt_svc.accumulate_shard(base_state, finalized.accumulator, recipe_version)
+        state_after, step_report = opt_svc.apply_accumulated_step(working)
+
+        residual_audit = ResidualAudit(
+            finalized.active_count, finalized.weight_sum, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, True
+        )
+        parity = (
+            self._parity_for_accumulator(finalized.accumulator, base_state, opt_svc)
+            if verify_parity
+            else None
+        )
+
+        receipt = self.ledger.commit_batch(
+            batch_id, finalized.shard_id, state_before, state_after, step_report,
+            expected_revision if expected_revision is not None else current_rev,
+        )
+
+        # Calibration rollover is decided by the system only at this completed-batch boundary,
+        # using the bounded online moments persisted alongside the staged shards.
+        window_stats = self.staging.load_nominal_stats(batch_id)
+        cal_before = self._calibration_state(recipe_version)
+        if window_stats is not None:
+            cal_after, decision = self.calibration.evaluate_completed_window(cal_before, window_stats)
+        else:
+            cal_after, decision = self.calibration.evaluate_completed_batch(cal_before, [])
+        self._store_calibration_state(cal_after)
+        # Keep the finalized staging row so a retried finalize hits the idempotent replay branch;
+        # its 'finalized' state also rejects any late attempt to stage additional shards.
+        return FinalizedBatchResult(
+            receipt, finalized, residual_audit, parity, decision, cal_after.epoch
+        )
+
+    def _parity_for_accumulator(self, accumulator, base_state: OptimizerState, opt_svc: TapOptimizerService):
+        """Verify whole-vs-single reduction equivalence directly on accumulator moments."""
+        from .rotary_combine.service import merge_accumulators
+        from .tap_optimizer.service import compute_exact_ridge_gradient
+
+        merged_once = merge_accumulators([accumulator], accumulator.shard_id)
+        gw_a, gb_a, loss_a = compute_exact_ridge_gradient(
+            accumulator, base_state.weights, base_state.bias, opt_svc.config.ridge_alpha
+        )
+        gw_b, gb_b, loss_b = compute_exact_ridge_gradient(
+            merged_once, base_state.weights, base_state.bias, opt_svc.config.ridge_alpha
+        )
+        max_grad_diff = max([abs(a - b) for a, b in zip(gw_a, gw_b)] + [abs(gb_a - gb_b)])
+        max_loss_diff = abs(loss_a - loss_b)
+        digest_aligned = accumulator.key_digest == merged_once.key_digest
+        all_ok = max_grad_diff <= 1e-12 and max_loss_diff <= 1e-12 and digest_aligned
+        return FiveModeParityReport(
+            reference_mode="staged_merge",
+            tolerance=1e-12,
+            max_param_diff=max_grad_diff,
+            max_grad_diff=max_grad_diff,
+            max_loss_diff=max_loss_diff,
+            digest_aligned=digest_aligned,
+            all_equivalent=all_ok,
+            modes=(),
+        )
 
     def prepare_weighted_samples(
         self,

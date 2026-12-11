@@ -37,6 +37,15 @@
 - 氧传感尖峰（`oxygen_ppm >= 420.0`）或结圈拖速（`kiln_rpm < 0.75`）降权为 `0.15`；物理越界样本隔离降权为 `0.0`。
 - 单分片样本数 `>= 3` 且异常占比 `>= 50%` 时触发分片隔离（长尾优质粉体除外）。
 
+### 1.3 标定治理与分批入账不变量
+
+- **尖峰不污染标定**：标定拟合仅纳入 `sentinel` 裁决为 `accepted` 的正常料斗；氧尖峰、结圈降速、物理越界与高碳高压实长尾样本均不进入标定中心/离散度估计。同一正常料斗在“伴随尖峰上报”与“干净上报”下得到完全相同的标准化读数。
+- **纪元批次内冻结**：批次在首个分片到达时锁定当前标定纪元；该批所有分片（含重试与并发）都用同一 profile 变换，保证同批权重可比。标定 profile 只能在批次完成结算后切换，绝不在在途批次中途更换。
+- **系统决定换标**：`drift_calibration` 维护有界在线窗口矩，当正常样本数达到 `min_normal_samples` 且每通道达到 `min_per_channel_samples` 后启用首个纪元；此后仅当最大归一化漂移 `>= drift_epsilon` 时，在下一个已完成批次边界滚动到新纪元。样本未收齐时维持旧纪元。
+- **分批=整批**：分批/并发暂存在结算时按 `ShardAccumulator` 精确结合律合并，`weight_sum`、`active_count` 与 `key_digest` 与一次性整批上报严格一致。
+- **崩溃续跑与幂等**：暂存分片与标定矩均落在 SQLite WAL 事务中；进程中断后重开可重合并出连续运行的同一账本。`(batch_id, shard_key)` 与结算 `batch_id` 均幂等，重试不重复入账。
+- **有界资源**：标定统计为每通道固定大小的 52 位精度 `Decimal` 在线矩，峰值内存与料斗总长度无关；600 料斗分批路径耗时保持 O(N)。
+
 ## 2. HTTP API 规范
 
 ### `GET /healthz`
@@ -70,6 +79,28 @@
 }
 ```
 响应状态码：`200 OK`（成功或幂等重放 `receipt.duplicate=true`）、`400 Bad Request`（参数校验失败）、`409 Conflict`（乐观锁或工艺版本锁冲突）。
+
+### `POST /cathode/batches/stage`
+分批或并发上报一个料斗分片。请求体：
+```json
+{
+  "batch_id": "batch-20261210-001",
+  "shard_key": "kiln-RCK-01-part-0",
+  "recipe_version": "carb-v1",
+  "shard_id": "multi-kiln",
+  "batch_span": 16,
+  "readings": []
+}
+```
+- 幂等键为 `(batch_id, shard_key)`：重试同一分片返回 `stage_receipt.duplicate=true` 且不重复入账。
+- 批次首次接触时锁定 `recipe_version`、`shard_id` 与当前标定纪元 `calibration_epoch`；后续分片身份或纪元不一致返回 `409 staging_conflict`，且不产生部分写入。
+- 尖峰在标定前裁决，仅正常料斗进入有界在线标定统计；暂存只持久化固定大小矩，不保留原始读数。
+
+### `POST /cathode/batches/finalize`
+请求体：`{"batch_id": "batch-20261210-001", "expected_revision": 0, "verify_parity": true}`。合并该批全部分片的精确 `ShardAccumulator`，执行一次优化步进并幂等入账，随后仅在该已完成批次边界由系统评估是否切换标定纪元。重复结算返回 `receipt.duplicate=true`，不重复入账。
+
+### `GET /cathode/batches/status?batch_id=...`
+返回单个在途批次的分片数、去重分片数、高精度十进制 `staged_weight_sum`、活跃样本数、`key_digest` 与标定纪元；省略 `batch_id` 时返回全部在途批次。
 
 ### `GET /cathode/ledger?limit=20`
 返回检查点修订号、当前参数权重/偏置、已提交/已撤回批次数及近期回执摘要。

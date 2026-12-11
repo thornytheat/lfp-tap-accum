@@ -55,7 +55,7 @@ def _cmd_bench(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _cmd_fault_replay(_args: argparse.Namespace) -> dict[str, object]:
-    """Replay numerical, sentinel, version-lock, optimistic-lock, and rollback edge scenarios."""
+    """Replay numerical, sentinel, version-lock, optimistic-lock, rollback, and split-batch scenarios."""
     pipeline = CathodeAlignmentPipeline(db_path=":memory:")
     try:
         base = 1_000_000_000.0
@@ -87,6 +87,8 @@ def _cmd_fault_replay(_args: argparse.Namespace) -> dict[str, object]:
         ]
         ep = pipeline.carbon_rescale.fit_and_register(extreme_rows, "carb-extreme")
 
+        split_summary = _split_batch_replay(pipeline)
+
         return {
             "mode": "fault-replay",
             "cancellation_variance": float(var_dec),
@@ -102,9 +104,51 @@ def _cmd_fault_replay(_args: argparse.Namespace) -> dict[str, object]:
                 and ep.spec_for("oxygen_ppm").spread > 0.0
                 and ep.spec_for("kiln_rpm").is_constant
             ),
+            "split_batch_replay": split_summary,
         }
     finally:
         pipeline.close()
+
+
+def _split_batch_replay(pipeline: CathodeAlignmentPipeline) -> dict[str, object]:
+    """Exercise split/concurrent staging, idempotent retry, spike isolation, and system rollover."""
+    rows = generate_kiln_hopper_stream(count=48, seed=909, inject_faults=True)
+
+    # Whole-batch reference staged as a single shard under the same calibration governance.
+    pipeline.stage_hopper_shard("split-whole", "shard-0", rows, "carb-v1", batch_span=12)
+    whole = pipeline.finalize_staged_batch("split-whole", verify_parity=False)
+
+    # The same batch replayed in four concurrent shards must land identical weights and digest.
+    chunks = [rows[i : i + 12] for i in range(0, 48, 12)]
+    stage_receipts = [
+        pipeline.stage_hopper_shard("split-multi", f"shard-{idx}", chunk, "carb-v1", batch_span=12)
+        for idx, chunk in enumerate(chunks)
+    ]
+    # Retry one shard: it must be flagged duplicate and not change the staged weight sum.
+    before_retry = pipeline.staging.get_batch_status("split-multi")
+    retry = pipeline.stage_hopper_shard("split-multi", "shard-0", chunks[0], "carb-v1", batch_span=12)
+    after_retry = pipeline.staging.get_batch_status("split-multi")
+    split = pipeline.finalize_staged_batch("split-multi", verify_parity=True)
+    replay = pipeline.finalize_staged_batch("split-multi", verify_parity=False)
+
+    return {
+        "whole_weight_sum": whole.finalize.weight_sum,
+        "split_weight_sum": split.finalize.weight_sum,
+        "weight_parity": whole.finalize.weight_sum == split.finalize.weight_sum,
+        "digest_parity": whole.receipt.step_report.key_digest == split.receipt.step_report.key_digest,
+        "shard_retry_duplicate": bool(retry.stage_receipt.duplicate),
+        "retry_weight_stable": (
+            before_retry is not None
+            and after_retry is not None
+            and before_retry.staged_weight_sum == after_retry.staged_weight_sum
+        ),
+        "staged_shard_count": split.finalize.shard_count,
+        "finalize_replay_duplicate": bool(replay.receipt.duplicate),
+        "parity_report_ok": bool(split.parity_report and split.parity_report.all_equivalent),
+        "calibration_epoch_after": split.calibration_epoch_after,
+        "calibration_switch_reason": split.calibration_decision.reason,
+        "stage_duplicates": [r.stage_receipt.duplicate for r in stage_receipts],
+    }
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:

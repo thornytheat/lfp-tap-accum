@@ -8,6 +8,7 @@ import json
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .batch_staging.service import StagingConflictError
 from .cathode_ledger.contracts import OptimisticLockError
 from .hopper_slice.contracts import HopperReading, SinterWindow
 from .pipeline import CathodeAlignmentPipeline
@@ -17,6 +18,9 @@ ROUTES_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL status"},
     {"method": "GET", "path": "/routes", "summary": "Registered HTTP API routes"},
     {"method": "POST", "path": "/cathode/hoppers/align", "summary": "Align hopper micro-batches and commit step"},
+    {"method": "POST", "path": "/cathode/batches/stage", "summary": "Stage one split/concurrent hopper shard idempotently"},
+    {"method": "POST", "path": "/cathode/batches/finalize", "summary": "Merge staged shards, commit step, and roll calibration"},
+    {"method": "GET", "path": "/cathode/batches/status", "summary": "Inspect in-flight staged batch progress"},
     {"method": "GET", "path": "/cathode/ledger", "summary": "Inspect checkpoint state and recent batch receipts"},
     {"method": "POST", "path": "/cathode/shards/retract", "summary": "Retract late or invalid shard batch"},
     {"method": "POST", "path": "/cathode/rules", "summary": "Register or update carbonization recipe rule"},
@@ -77,6 +81,20 @@ class CathodeRequestHandler(BaseHTTPRequestHandler):
             limit = int(parse_qs(parsed.query).get("limit", ["20"])[0])
             self._send_json(HTTPStatus.OK, self.server.pipeline.ledger_snapshot(max(1, min(limit, 200))).to_dict())
             return
+        if parsed.path == "/cathode/batches/status":
+            batch_id = parse_qs(parsed.query).get("batch_id", [""])[0].strip()
+            if not batch_id:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"open_batches": [s.to_dict() for s in self.server.pipeline.staging.list_open_batches()]},
+                )
+                return
+            status = self.server.pipeline.staging.get_batch_status(batch_id)
+            if status is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "staged_batch_not_found", "batch_id": batch_id})
+                return
+            self._send_json(HTTPStatus.OK, status.to_dict())
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": parsed.path})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -90,12 +108,18 @@ class CathodeRequestHandler(BaseHTTPRequestHandler):
         try:
             if route == "/cathode/hoppers/align":
                 self._handle_align(body)
+            elif route == "/cathode/batches/stage":
+                self._handle_stage(body)
+            elif route == "/cathode/batches/finalize":
+                self._handle_finalize(body)
             elif route == "/cathode/shards/retract":
                 self._handle_retract(body)
             elif route == "/cathode/rules":
                 self._handle_register_rule(body)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": route})
+        except StagingConflictError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": "staging_conflict", "detail": str(exc)})
         except OptimisticLockError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": "optimistic_lock_conflict", "detail": str(exc)})
         except RecipeVersionLockError as exc:
@@ -124,6 +148,41 @@ class CathodeRequestHandler(BaseHTTPRequestHandler):
             batch_span=int(body.get("batch_span", 16)),
             window=window,
             shard_id=str(body.get("shard_id", "multi-kiln")),
+            expected_revision=expected_rev,
+            verify_parity=bool(body.get("verify_parity", True)),
+        )
+        self._send_json(HTTPStatus.OK, result.to_dict())
+
+    def _handle_stage(self, body: dict[str, Any]) -> None:
+        batch_id = str(body.get("batch_id", "")).strip()
+        shard_key = str(body.get("shard_key", "")).strip()
+        raw_rows = body.get("readings")
+        if not batch_id or not shard_key or not isinstance(raw_rows, list) or not raw_rows:
+            raise ValueError("batch_id, shard_key and a non-empty readings list are required")
+        readings = [HopperReading.from_dict(item) for item in raw_rows]
+        window = (
+            SinterWindow(int(body["window_start_sec"]), int(body["window_end_sec"]))
+            if "window_start_sec" in body and "window_end_sec" in body
+            else None
+        )
+        result = self.server.pipeline.stage_hopper_shard(
+            batch_id=batch_id,
+            shard_key=shard_key,
+            readings=readings,
+            recipe_version=str(body.get("recipe_version", "carb-v1")),
+            batch_span=int(body.get("batch_span", 16)),
+            window=window,
+            logical_shard_id=str(body.get("shard_id", "multi-kiln")),
+        )
+        self._send_json(HTTPStatus.OK, result.to_dict())
+
+    def _handle_finalize(self, body: dict[str, Any]) -> None:
+        batch_id = str(body.get("batch_id", "")).strip()
+        if not batch_id:
+            raise ValueError("batch_id is required")
+        expected_rev = int(body["expected_revision"]) if body.get("expected_revision") is not None else None
+        result = self.server.pipeline.finalize_staged_batch(
+            batch_id=batch_id,
             expected_revision=expected_rev,
             verify_parity=bool(body.get("verify_parity", True)),
         )

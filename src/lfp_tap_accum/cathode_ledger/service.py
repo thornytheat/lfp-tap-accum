@@ -32,6 +32,9 @@ SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS retraction_log ("
     "retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL,"
     "reason TEXT NOT NULL, revision_after INTEGER NOT NULL, created_at TEXT NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS calibration_state ("
+    "recipe_version TEXT PRIMARY KEY, epoch INTEGER NOT NULL, state_json TEXT NOT NULL,"
+    "updated_at TEXT NOT NULL);"
 )
 
 
@@ -95,6 +98,29 @@ class CathodeLedgerService:
     def journal_mode(self) -> str:
         row = self._conn.execute("PRAGMA journal_mode;").fetchone()
         return str(row[0]).lower() if row else ""
+
+    def load_calibration_state(self, recipe_version: str):
+        """Return the persisted calibration governance state for a recipe, or None if absent."""
+        from ..drift_calibration.contracts import CalibrationGovernanceState
+
+        row = self._conn.execute(
+            "SELECT state_json FROM calibration_state WHERE recipe_version = ?", (recipe_version,)
+        ).fetchone()
+        if row is None:
+            return None
+        return CalibrationGovernanceState.from_snapshot_dict(json.loads(row["state_json"]))
+
+    def save_calibration_state(self, state) -> int:
+        """Persist calibration epoch/profile/window stats atomically; returns the stored epoch."""
+        now = _utc_now()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO calibration_state VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(recipe_version) DO UPDATE SET epoch=excluded.epoch, "
+                "state_json=excluded.state_json, updated_at=excluded.updated_at",
+                (state.recipe_version, int(state.epoch), json.dumps(state.to_snapshot_dict()), now),
+            )
+        return int(state.epoch)
 
     def register_recipe(self, rule: CarbonRecipeRule) -> CarbonRecipeRule:
         now = rule.created_at or _utc_now()

@@ -10,21 +10,25 @@
 
 ## 2. 子包 DAG 拓扑与隔离边界
 
-系统由 7 个独立子包和 1 个顶层编排层构成，严格满足无环依赖（DAG）：
+系统由 9 个独立子包和 1 个顶层编排层构成，严格满足无环依赖（DAG）：
 
 ```text
 hopper_slice
    ├──> carbon_rescale
    │       └──> kiln_sentinel
-   │               └──> rotary_combine
-   │                       ├──> tap_optimizer
-   │                       │       └──> cathode_ledger
-   │                       └──> density_diff (依赖 kiln_sentinel / rotary_combine / tap_optimizer)
+   │               ├──> rotary_combine
+   │               │       ├──> tap_optimizer
+   │               │       │       └──> cathode_ledger
+   │               │       └──> batch_staging (持久化 ShardAccumulator 分片暂存)
+   │               └──> drift_calibration (正常料斗在线标定矩与纪元治理)
+   │                       └──> (经 pipeline 写入 cathode_ledger.calibration_state)
+   └──> density_diff (依赖 kiln_sentinel / rotary_combine / tap_optimizer)
    └──> pipeline (顶层装配与 CLI / HTTP 入口)
 ```
 
 - 每个子包固定包含 `__init__.py`、`contracts.py`、`service.py` 三个源码文件。
 - 跨子包仅允许导入对方 `contracts` 或 `service`（或包入口导出符号），禁止穿透私有实现。
+- `drift_calibration` 只依赖 `hopper_slice` / `carbon_rescale` / `kiln_sentinel`；`batch_staging` 只依赖 `rotary_combine`，二者互不依赖，均不反向引用 `cathode_ledger`，由 `pipeline` 负责装配与持久化。
 
 ## 3. 核心数值与事务机制
 
@@ -48,7 +52,20 @@ hopper_slice
 
 - `TapOptimizerService` 直接从 `ShardAccumulator` 精确求解加权岭回归梯度与目标函数值，执行防溢出 L2 梯度范数限幅后步进参数。
 - 严格版本锁拒绝跨配方混入累积；调用 `switch_recipe_version` 强制清空挂起缓冲并递增 `version_reset_count`。
-- `CathodeLedgerService` 使用 SQLite WAL 模式持久化 `carbon_recipes`、`ledger_checkpoint`、`batch_commits` 与 `retraction_log`，提供按 `batch_id` 幂等去重、基于 `expected_revision` 的乐观锁冲突拦截（HTTP 409）以及迟到分片撤回回滚。
+- `CathodeLedgerService` 使用 SQLite WAL 模式持久化 `carbon_recipes`、`ledger_checkpoint`、`batch_commits` 与 `retraction_log`，提供按 `batch_id` 幂等去重、基于 `expected_revision` 的乐观锁冲突拦截（HTTP 409）以及迟到分片撤回回滚。`calibration_state` 表以配方为主键保存标定纪元、活动 profile 与有界在线窗口矩。
+
+### 3.5 尖峰免疫的有界在线标定治理 (`drift_calibration`)
+
+- 标定资格由 `kiln_sentinel` 裁决前置：只有 `accepted` 正常料斗进入标定，氧尖峰/结圈降速/物理越界/高碳长尾样本一律不参与中心与离散度估计，因此混入尖峰不会改变正常料斗的标准化读数。
+- `OnlineCalibrationAccumulator` 为每个特征通道维护锚点平移后的一阶、二阶 Decimal 在线矩（固定大小，无原始读数留存），并提供精确平行轴 `merge_snapshot`，使分批统计可按任意顺序结合。
+- 标定纪元 `epoch` 仅在已完成批次边界由 `CalibrationGovernanceService` 决定：正常样本未达阈值时维持旧纪元（`insufficient_nominal_samples`）；首次收齐启用 `bootstrap_calibration_ready`；之后按中心/离散度相对活动 profile 的最大归一化漂移是否达到 `drift_epsilon`，决定 `slow_drift_epoch_rollover` 或 `within_drift_tolerance`。在途批次始终沿用开批时锁定的 profile，保证同批权重可比。
+
+### 3.6 分批暂存、幂等与崩溃续跑 (`batch_staging`)
+
+- `staged_batches` / `staged_shards` 两张 WAL 表以 `(batch_id, shard_key)` 为幂等键，重试同一分片只覆盖同一行并递增 `attempt`，绝不重复累加权重。
+- 批次首次接触即锁定配方、逻辑分片与标定纪元，身份或纪元不符在写入前抛 `StagingConflictError`（HTTP 409），杜绝部分写入与跨版串扰。
+- 每个分片持久化其精确 `ShardAccumulator` 快照与该分片正常料斗的有界标定矩；结算时 `merge_accumulators` 按结合律合并，使分批/并发上报的 `weight_sum`、`active_count`、`key_digest` 与一次性整批上报严格相等。
+- 所有写入均为 SQLite 事务，崩溃后重开账本可重合并出与连续运行一致的状态；结算成功后保留 `finalized` 行以承接幂等重放，并拒绝任何迟到的新分片。
 
 ## 4. 后续迭代规划
 
